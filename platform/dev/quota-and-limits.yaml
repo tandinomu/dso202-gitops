@@ -1,0 +1,43 @@
+# =============================================================================
+# File        : platform/dev/quota-and-limits.yaml
+# Assignment  : DSO202 Assignment 4 (objects from Assignment 2)
+# Descriptor  : Unit I 1.5.3 - ResourceQuota and LimitRange; Unit II 2.1
+# Purpose     : The Assignment 2 quota and default limits, unchanged except for
+#               the namespace (dso202-dev). Delivered by the platform-dev
+#               Application; the dso202 project cannot create or change them.
+#
+# Headroom with the chart's resources: database, backend and frontend run as
+# three Pods; a rolling update or the smoke-test Job adds a fourth, which
+# fits 'pods: "4"'. Limits in the worst case are 1.75 CPU and about 1.2 GiB.
+# Scaling the backend to 3 replicas by hand (Task 8) exceeds the Pod count, so
+# the quota rejects the extra Pod; self-heal still restores one replica.
+# =============================================================================
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: dso202-quota
+  namespace: dso202-dev
+spec:
+  hard:
+    pods: "4"
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: dso202-limitrange
+  namespace: dso202-dev
+spec:
+  limits:
+    - type: Container
+      # Used only for a container that states no limits of its own. Every
+      # container in the chart states its own (requirement C7).
+      default:
+        cpu: "500m"
+        memory: "256Mi"
+      defaultRequest:
+        cpu: "100m"
+        memory: "128Mi"
