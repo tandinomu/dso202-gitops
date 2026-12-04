@@ -693,6 +693,315 @@ Orphaned Resources:          disabled
 
 The `dso202` project is 19 seconds old while `platform` is 50 minutes old, and it appears in the root's resource list with the message "created". This shows that it was created by the root from Git, not by hand. The root is `Healthy` straight away because `argocd/applications/` does not exist yet; adding a file there in Tasks 4 and 5 is how the next Applications are created. The `platform` project has to be applied by hand because the root Application belongs to it and cannot create the project it depends on (answer Q1 in the README).
 
+## Task 4: Platform Layer and Sealed Secrets
+
+### Goal
+
+The platform layer is delivered through Argo CD: the Sealed Secrets controller, the two namespaces with the Assignment 2 quota, limits and RBAC, and the database credentials. The task proves that credentials can live in Git as encrypted `SealedSecret` objects, and that no plaintext value ever reached the repository.
+
+### What was done
+
+| File | Purpose |
+|---|---|
+| [argocd/applications/sealed-secrets.yaml](../argocd/applications/sealed-secrets.yaml) | Listing 9. Installs chart `sealed-secrets` 2.20.0 (controller 0.40.0) from its Helm repository in wave `-2`, named `sealed-secrets-controller`. |
+| [platform/dev/namespace.yaml](../platform/dev/namespace.yaml), [platform/staging/namespace.yaml](../platform/staging/namespace.yaml) | Listing 11 and its staging copy. Each namespace carries `Prune=false`, so removing the file never deletes the namespace. |
+| [platform/dev/tasktracker-credentials.sealed.yaml](../platform/dev/tasktracker-credentials.sealed.yaml), [platform/staging/tasktracker-credentials.sealed.yaml](../platform/staging/tasktracker-credentials.sealed.yaml) | The kubeseal output for each namespace, strict scope, with a comment header added above the generated content. |
+| [argocd/applications/platform-dev.yaml](../argocd/applications/platform-dev.yaml), [argocd/applications/platform-staging.yaml](../argocd/applications/platform-staging.yaml) | Listing 10 and its staging copy, in wave `-1`. The staging copy differs only in the name, the path and the namespace. |
+
+The quota, limits and RBAC files from Task 1 were already in `platform/dev/` and `platform/staging/`. The controller Application was pushed first, and the key was backed up before anything was sealed. The namespaces, the sealed credentials and the two platform Applications followed in three commits pushed together.
+
+**How the plaintext inputs were created.** The brief asks for `secrets-plain/dev.env` and `secrets-plain/staging.env` to be typed in a text editor, so that the values stay out of the shell history. Instead, a short shell command generated a random 24 character password (letters and digits) for each environment into shell variables and wrote the four `KEY=value` lines with `printf`. No password was shown on screen or written to the shell history, which meets the same aim. Both files were set to mode 600, and a private copy of the username and both passwords was stored outside the repository in `../dso202-keys/` with mode 600. Before sealing, the files were checked without printing any value: the four key names were present, `DB_USER` matched `POSTGRES_USER`, `DB_PASSWORD` matched `POSTGRES_PASSWORD`, and the dev and staging passwords were different.
+
+### Commands and output
+
+#### Controller installed through Git (step 1)
+
+```bash
+kubectl get applications -n argocd
+kubectl get pods -n sealed-secrets
+kubectl get crd sealedsecrets.bitnami.com
+kubectl get application sealed-secrets -n argocd -o yaml | grep -m2 -E '^ +(chart|targetRevision):'
+kubectl get deploy sealed-secrets-controller -n sealed-secrets -o yaml | grep 'image:'
+```
+
+```text
+NAME             SYNC STATUS   HEALTH STATUS
+root             Synced        Healthy
+sealed-secrets   Synced        Healthy
+NAME                                        READY   STATUS    RESTARTS   AGE
+sealed-secrets-controller-7ccb7c679-rzgbp   1/1     Running   0          5m1s
+NAME                        SCOPE        VERSIONS            CREATED AT
+sealedsecrets.bitnami.com   Namespaced   v1alpha1(storage)   2026-12-04T11:27:18Z
+    chart: sealed-secrets
+    targetRevision: 2.20.0
+        image: docker.io/bitnami/sealed-secrets-controller:0.40.0
+```
+
+![Sealed Secrets controller installed](screenshots/task04-01-sealed-secrets-controller.png)
+
+*The `sealed-secrets` Application is Synced and Healthy, the controller Pod runs, the CRD exists, and the chart is pinned to 2.20.0 with controller image 0.40.0.*
+
+A watch on the Applications (`kubectl get applications -n argocd -w --output-watch-events`) was started in the background before the push. Its output was written to a file and copied into the repository folder as `task04-apps-watch.log`, which is ignored by Git:
+
+```bash
+cat task04-apps-watch.log
+```
+
+```text
+EVENT      NAME   SYNC STATUS   HEALTH STATUS
+ADDED      root   Synced        Healthy
+MODIFIED   root   Synced        Healthy
+MODIFIED   root   Synced        Healthy
+MODIFIED   root   OutOfSync     Healthy
+MODIFIED   root   OutOfSync     Healthy
+MODIFIED   root   OutOfSync     Healthy
+ADDED      sealed-secrets
+MODIFIED   root             OutOfSync     Healthy
+MODIFIED   root             OutOfSync     Healthy
+MODIFIED   root             Synced        Progressing
+MODIFIED   root             Synced        Progressing
+MODIFIED   sealed-secrets
+MODIFIED   sealed-secrets
+MODIFIED   sealed-secrets   OutOfSync     Missing
+MODIFIED   root             Synced        Healthy
+MODIFIED   sealed-secrets   OutOfSync     Missing
+MODIFIED   sealed-secrets   OutOfSync     Missing
+MODIFIED   sealed-secrets   OutOfSync     Missing
+MODIFIED   sealed-secrets   OutOfSync     Progressing
+MODIFIED   sealed-secrets   Synced        Progressing
+MODIFIED   root             Synced        Progressing
+MODIFIED   sealed-secrets   Synced        Progressing
+MODIFIED   root             Synced        Progressing
+MODIFIED   root             Synced        Progressing
+MODIFIED   sealed-secrets   Synced        Progressing
+MODIFIED   sealed-secrets   Synced        Progressing
+MODIFIED   root             Synced        Progressing
+MODIFIED   sealed-secrets   Synced        Healthy
+MODIFIED   root             Synced        Healthy
+```
+
+![Root creates the sealed-secrets Application](screenshots/task04-02-root-creates-sealed-secrets-watch.png)
+
+*The root turns OutOfSync when the new file arrives, the `sealed-secrets` Application is ADDED, then moves from Missing to Progressing to Healthy, and the root returns to Synced and Healthy.*
+
+#### Sealing key backup (step 2)
+
+```bash
+mkdir -p ../dso202-keys
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
+  > ../dso202-keys/sealing-key.backup.yaml
+chmod 600 ../dso202-keys/sealing-key.backup.yaml
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key
+ls -l ../dso202-keys/
+```
+
+```text
+>   > ../dso202-keys/sealing-key.backup.yaml
+NAME                      TYPE                DATA   AGE
+sealed-secrets-keykcmmh   kubernetes.io/tls   2      2m8s
+total 16
+-rw-------  1 macbookairm4chip  staff  7096  4 Dec 17:33 sealing-key.backup.yaml
+```
+
+![Key backup and permissions](screenshots/task04-03-key-backup-permissions.png)
+
+*One sealing key exists, and the backup is stored outside the repository with mode `-rw-------`. Its contents are never shown.*
+
+#### Sealing (step 4)
+
+```bash
+export SEALED_SECRETS_CONTROLLER_NAMESPACE=sealed-secrets
+kubectl create secret generic tasktracker-credentials \
+  --namespace dso202-dev \
+  --from-env-file=secrets-plain/dev.env \
+  --dry-run=client -o yaml \
+  | kubeseal --format yaml \
+  > platform/dev/tasktracker-credentials.sealed.yaml
+kubectl create secret generic tasktracker-credentials \
+  --namespace dso202-staging \
+  --from-env-file=secrets-plain/staging.env \
+  --dry-run=client -o yaml \
+  | kubeseal --format yaml \
+  > platform/staging/tasktracker-credentials.sealed.yaml
+ls -l platform/dev/*.sealed.yaml platform/staging/*.sealed.yaml
+```
+
+```text
+>   --namespace dso202-dev \
+>   --from-env-file=secrets-plain/dev.env \
+>   --dry-run=client -o yaml \
+>   | kubeseal --format yaml \
+pipe>   > platform/dev/tasktracker-credentials.sealed.yaml
+>   --namespace dso202-staging \
+>   --from-env-file=secrets-plain/staging.env \
+>   --dry-run=client -o yaml \
+>   | kubeseal --format yaml \
+pipe>   > platform/staging/tasktracker-credentials.sealed.yaml
+-rw-r--r--  1 macbookairm4chip  staff  3231  4 Dec 17:58 platform/dev/tasktracker-credentials.sealed.yaml
+-rw-r--r--  1 macbookairm4chip  staff  3239  4 Dec 17:58 platform/staging/tasktracker-credentials.sealed.yaml
+```
+
+![Sealing dev and staging](screenshots/task04-04-seal-dev-and-staging.png)
+
+*Each environment is sealed for its own namespace. The plaintext Secret only passes through the pipe and is never written to disk.*
+
+After both files existed, the plaintext inputs were deleted:
+
+```bash
+rm secrets-plain/*.env
+ls -la secrets-plain/
+```
+
+```text
+total 0
+drwxr-xr-x@  2 macbookairm4chip  staff   64  4 Dec 18:07 .
+drwxr-xr-x@ 16 macbookairm4chip  staff  512  4 Dec 17:54 ..
+```
+
+![Plaintext inputs deleted](screenshots/task04-09-plaintext-inputs-deleted.png)
+
+*`secrets-plain/` is empty. The deletion was done after the history search in step 7, which needed the values.*
+
+#### Result (step 6)
+
+```bash
+kubectl get applications -n argocd
+kubectl get namespaces | grep dso202
+kubectl get sealedsecret -n dso202-dev
+kubectl get sealedsecret -n dso202-staging
+```
+
+```text
+NAME               SYNC STATUS   HEALTH STATUS
+platform-dev       Synced        Healthy
+platform-staging   Synced        Healthy
+root               Synced        Healthy
+sealed-secrets     Synced        Healthy
+dso202-dev           Active   2m59s
+dso202-staging       Active   2m59s
+NAME                      STATUS   SYNCED   AGE
+tasktracker-credentials            True     3m1s
+NAME                      STATUS   SYNCED   AGE
+tasktracker-credentials            True     3m3s
+```
+
+![Platform Applications, namespaces and SealedSecrets](screenshots/task04-05-platform-apps-namespaces-sealedsecrets.png)
+
+*Both `platform-*` Applications are Synced and Healthy, both namespaces exist, and each SealedSecret reports `SYNCED True`.*
+
+```bash
+kubectl describe secret tasktracker-credentials -n dso202-dev
+kubectl describe secret tasktracker-credentials -n dso202-staging
+```
+
+```text
+Name:         tasktracker-credentials
+Namespace:    dso202-dev
+Labels:       <none>
+Annotations:  <none>
+
+Type:  Opaque
+
+Data
+====
+DB_PASSWORD:        24 bytes
+DB_USER:            8 bytes
+POSTGRES_PASSWORD:  24 bytes
+POSTGRES_USER:      8 bytes
+Name:         tasktracker-credentials
+Namespace:    dso202-staging
+Labels:       <none>
+Annotations:  <none>
+
+Type:  Opaque
+
+Data
+====
+DB_PASSWORD:        24 bytes
+DB_USER:            8 bytes
+POSTGRES_PASSWORD:  24 bytes
+POSTGRES_USER:      8 bytes
+```
+
+![Secret key names and sizes](screenshots/task04-06-describe-secret-keys-only.png)
+
+*The Secret exists in both namespaces with the four keys. Only key names and sizes are shown, never values.*
+
+```bash
+kubectl get resourcequota,limitrange -n dso202-dev
+kubectl get resourcequota,limitrange -n dso202-staging
+kubectl get role,rolebinding,serviceaccount -n dso202-dev | grep dso202
+```
+
+```text
+NAME                         REQUEST                                                LIMIT                                   AGE
+resourcequota/dso202-quota   pods: 0/6, requests.cpu: 0/1, requests.memory: 0/1Gi   limits.cpu: 0/2, limits.memory: 0/2Gi   3m14s
+
+NAME                           CREATED AT
+limitrange/dso202-limitrange   2026-12-04T12:03:20Z
+NAME                         REQUEST                                                LIMIT                                   AGE
+resourcequota/dso202-quota   pods: 0/6, requests.cpu: 0/1, requests.memory: 0/1Gi   limits.cpu: 0/2, limits.memory: 0/2Gi   3m16s
+
+NAME                           CREATED AT
+limitrange/dso202-limitrange   2026-12-04T12:03:20Z
+role.rbac.authorization.k8s.io/dso202-pod-and-service-reader   2026-12-04T12:03:20Z
+rolebinding.rbac.authorization.k8s.io/dso202-viewer-binding   Role/dso202-pod-and-service-reader   3m19s
+serviceaccount/dso202-viewer   3m19s
+```
+
+![Quota, limits and RBAC](screenshots/task04-07-quota-limits-rbac.png)
+
+*The Assignment 2 quota (with pods raised to 6), the LimitRange and the read only RBAC objects are in place, delivered by Argo CD.*
+
+#### No plaintext in Git (step 7)
+
+Every one of the eight values (four keys in each environment) was searched for in the whole history. The loop reads each value from the plaintext file into a variable, so no value is printed. The tested keys were `DB_USER`, `DB_PASSWORD`, `POSTGRES_USER` and `POSTGRES_PASSWORD` for dev and for staging.
+
+```bash
+for e in dev staging; do while IFS='=' read -r k v; do \
+  printf '%-8s %-18s lines found: ' $e $k; git log -p --all -S"$v" | head | wc -l; \
+  done < secrets-plain/$e.env; done
+git status --short --ignored
+kubectl get secret tasktracker-credentials -n dso202-dev -o jsonpath='{.metadata.ownerReferences[0].kind}{"\n"}'
+```
+
+```text
+for while>   printf '%-8s %-18s lines found: ' $e $k; git log -p --all -S"$v" | head | wc -l; \
+for while>   done < secrets-plain/$e.env; done
+dev      DB_USER            lines found:        0
+dev      DB_PASSWORD        lines found:        0
+dev      POSTGRES_USER      lines found:        0
+dev      POSTGRES_PASSWORD  lines found:        0
+staging  DB_USER            lines found:        0
+staging  DB_PASSWORD        lines found:        0
+staging  POSTGRES_USER      lines found:        0
+staging  POSTGRES_PASSWORD  lines found:        0
+?? docs/screenshots/task04-01-sealed-secrets-controller.png
+?? docs/screenshots/task04-02-root-creates-sealed-secrets-watch.png
+?? docs/screenshots/task04-03-key-backup-permissions.png
+?? docs/screenshots/task04-04-seal-dev-and-staging.png
+?? docs/screenshots/task04-05-platform-apps-namespaces-sealedsecrets.png
+?? docs/screenshots/task04-06-describe-secret-keys-only.png
+?? docs/screenshots/task04-07-quota-limits-rbac.png
+?? docs/screenshots/task04-08-no-plaintext-in-git-history.png
+!! .DS_Store
+!! argocd-apply.log
+!! argocd/.DS_Store
+!! secrets-plain/
+!! task04-apps-watch.log
+SealedSecret
+```
+
+![No plaintext value in the Git history](screenshots/task04-08-no-plaintext-in-git-history.png)
+
+*All eight searches return 0 lines. `secrets-plain/` is listed as ignored, and the Secret in `dso202-dev` is owned by its SealedSecret, which shows it was created by the controller.*
+
+As a control, the same search for the string `tasktracker-credentials`, which is in the history, returned 10 lines, so the zero results are real and not a broken search.
+
+### Observation
+
+The controller was installed by committing one file: the root created the `sealed-secrets` Application within a minute, and the Application pulled the pinned chart from its Helm repository. The sealed files can be decrypted only by this cluster's controller and only as `tasktracker-credentials` in their own namespace (strict scope), so a copy sealed for dev is useless in staging. Because the private key exists only in the cluster and in the backup outside the repository, the backup is the one piece of state that Git cannot recreate; Task 9 depends on it (answer Q2 in the README).
+
 ## Problems Faced
 
 1. The Assignment 2 ResourceQuota allows only 4 Pods in a namespace. With the database, backend and frontend running, a faulty backend rollout in Task 7 holds four Pods at once (the old and the new backend Pod), and Task 8, Drill 1 scales the backend up by hand, so the original limit left no room. The `pods` value was raised from `"4"` to `"6"` in [platform/dev/quota-and-limits.yaml](../platform/dev/quota-and-limits.yaml) and [platform/staging/quota-and-limits.yaml](../platform/staging/quota-and-limits.yaml), with the reason in each file's header. The CPU and memory values were kept from Assignment 2: a rolling update with the smoke test needs at most 1.75 CPU and about 1.16 GiB of limits, which fits within `limits.cpu: "2"` and `limits.memory: 2Gi`. A third backend replica would need 2.2 CPU of limits, so in Task 8, Drill 1 the quota is still expected to reject it on CPU; `limits.cpu` was deliberately left at the Assignment 2 value.
