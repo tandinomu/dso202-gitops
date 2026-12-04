@@ -26,3 +26,7 @@ resources:
 patches:
   - path: argocd-cm-patch.yaml
   - path: argocd-rbac-cm-patch.yaml
+
+  # Added beyond Listing 3: a longer git fetch limit for the repo server on a
+  # slow network. The reason is given in the patch file's header.
+  - path: repo-server-exec-timeout-patch.yaml

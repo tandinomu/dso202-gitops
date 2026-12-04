@@ -1,0 +1,32 @@
+# =============================================================================
+# File        : bootstrap/argocd/repo-server-exec-timeout-patch.yaml
+# Assignment  : DSO202 Assignment 4
+# Descriptor  : Unit IV 4.2 (configuration), 4.1.4 (pulled automatically)
+# Purpose     : Raises the repo server's limit for git and other commands
+#               from the default 90 seconds to 10 minutes.
+#
+# Why this is needed:
+#   On the network used for this assignment GitHub serves data at about
+#   28 KB/s. The repository is about 4 MB, so a first fetch takes around
+#   two and a half minutes. With the default 90 second limit the repo server
+#   stops every fetch before it ends, and a stopped git fetch starts again
+#   from zero, so the root Application stayed at "Unknown" with
+#   "context deadline exceeded". Ten minutes leaves enough room for a full
+#   fetch on a slow link.
+#
+# This is the only setting added beyond the brief. The upstream manifest
+# (Listing 3) is unchanged; this file changes one environment variable of
+# the argocd-repo-server container and nothing else.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-repo-server
+spec:
+  template:
+    spec:
+      containers:
+        - name: argocd-repo-server
+          env:
+            - name: ARGOCD_EXEC_TIMEOUT
+              value: "10m"
