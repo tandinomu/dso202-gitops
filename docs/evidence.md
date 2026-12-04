@@ -687,7 +687,7 @@ Orphaned Resources:          disabled
 
 ![Root Application resource tree](screenshots/task03-06-root-resource-tree-ui.png)
 
-*The root Application's resource tree in the UI: `root` is Synced and Healthy, and its only child is the `dso202` AppProject. No Application exists in the `default` project.*
+*The root Application's resource tree in the UI: `root` is Synced and Healthy, and its only child is the `dso202` AppProject. No Application exists in the `default` project. The root is compared with `main (ccff920)`, while the last sync operation is still `a623456`, because the later commits changed only `docs/` and nothing under `argocd/`. The two "Author" rows of the status panel were hidden in the browser before the capture to keep an email address out of the report; nothing else on the page was changed.*
 
 ### Observation
 
