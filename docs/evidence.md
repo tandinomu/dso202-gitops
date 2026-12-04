@@ -583,7 +583,7 @@ kind: StatefulSet
 
 *The chart renders five kinds, and each one is in the whitelist. The sixth entry, `Job`, is the PostSync smoke test added in Task 5. No cluster scoped kind is allowed.*
 
-The final whitelist is exactly the one in Listing 8. No kind was added, because the chart renders no further namespaced kind; the database uses a `volumeClaimTemplate` inside the StatefulSet, so no separate `PersistentVolumeClaim` is rendered. `Namespace`, `ResourceQuota`, `LimitRange`, `Role`, `RoleBinding` and `SealedSecret` are absent, as the brief requires.
+The final whitelist is exactly the one in Listing 8. No kind was added, because the chart renders no further namespaced kind; the database uses a `volumeClaimTemplate` inside the StatefulSet, so no separate `PersistentVolumeClaim` is rendered. `Namespace`, `ResourceQuota`, `LimitRange`, `Role`, `RoleBinding` and `SealedSecret` are absent, as the brief requires. In Task 6 the whitelist was widened by `ReplicaSet` and `Pod`, which the chart does not render but which Argo CD needs to show Pods and their logs (Problems Faced, item 8).
 
 #### Root applied (step 4)
 
@@ -1347,6 +1347,145 @@ staging frontend on 8081: HTTP 200
 
 Dev deployed itself about seven minutes after the push, most of it spent pulling the three images, and the Pod timestamps follow the waves exactly: each tier is created only when the previous one is ready, and the smoke test runs last. Staging stayed `OutOfSync` and `Missing` until a person synchronised it, which is the approval gate between the environments; once the images were cached, its whole sync took 35 seconds. The brief expects the root to stay not `Healthy` until staging is synced once. On Argo CD v3.5.6 the root listed the staging child as `Missing` but reported itself `Healthy`, because a `Missing` resource is not counted against the parent's health; the root was `Progressing` while dev was still deploying, so the restored health check does pass a child's health upward. This is recorded as observed rather than forced.
 
+## Task 6: Access Control for Argo CD Users
+
+### Goal
+
+A second, read only Argo CD user is proven to see only the workload project and to be refused everything else, and its permission is then widened by exactly one rule: reading logs. The task shows that Argo CD RBAC is separate from Kubernetes RBAC.
+
+### What was done
+
+| File | Change |
+|---|---|
+| [bootstrap/argocd/argocd-rbac-cm-patch.yaml](../bootstrap/argocd/argocd-rbac-cm-patch.yaml) | The line `p, reviewer, logs, get, dso202/*, allow` was enabled by removing its leading `#`. Nothing else changed. |
+| [argocd/projects/dso202.yaml](../argocd/projects/dso202.yaml) | `ReplicaSet` and `Pod` were added to the namespaced whitelist, with a comment, so that Pods appear in the resource tree and their logs can be read (Problems Faced, item 8). |
+
+The `reviewer` account was declared in Task 2 (Listing 4) with read access to the `dso202` project only (Listing 5). Its password was generated at random into a shell variable, passed to `argocd account update-password` together with the admin password, and stored outside the repository in `../dso202-keys/argocd-reviewer-password.txt` with mode 600, so neither password appears on screen. The reviewer signed in under its own CLI context, `reviewer`, and in a separate, isolated browser window, so the admin session was never overwritten.
+
+### Commands and output
+
+#### Account and password (steps 1 and 2)
+
+```bash
+argocd account list
+ADMIN_PW="$(argocd admin initial-password -n argocd | head -1)"
+REVIEWER_PW="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)"
+umask 077; printf 'reviewer=%s\n' "$REVIEWER_PW" > ../dso202-keys/argocd-reviewer-password.txt
+argocd account update-password --account reviewer --current-password "$ADMIN_PW" --new-password "$REVIEWER_PW"
+unset ADMIN_PW
+ls -l ../dso202-keys/argocd-reviewer-password.txt
+```
+
+```text
+NAME      ENABLED  CAPABILITIES
+admin     true     login
+reviewer  true     login
+Password updated
+-rw-------  1 macbookairm4chip  staff  30  4 Dec 18:49 ../dso202-keys/argocd-reviewer-password.txt
+```
+
+![Account list and reviewer password](screenshots/task06-01-account-list-and-reviewer-password.png)
+
+*Two accounts exist, `admin` and `reviewer`. The reviewer password is set without being shown, and its copy is readable by the owner only.*
+
+#### Permission tests (step 3)
+
+The `app list` output is reduced to six columns and the denial to its message, so that no line wraps; both changes are visible in the commands.
+
+```bash
+argocd login localhost:8080 --username reviewer --insecure --name reviewer --password "$REVIEWER_PW"
+argocd --argocd-context reviewer app list | awk '{print $1, $4, $5, $6, $7, $NF}' | column -t
+argocd --argocd-context reviewer account can-i get applications 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer account can-i sync applications 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer account can-i get logs 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer proj get platform 2>&1 | grep -o 'PermissionDenied desc = [^"]*'
+```
+
+```text
+'reviewer:login' logged in successfully
+Context 'reviewer' updated
+NAME                        PROJECT  STATUS  HEALTH   SYNCPOLICY  TARGET
+argocd/tasktracker-dev      dso202   Synced  Healthy  Auto-Prune  main
+argocd/tasktracker-staging  dso202   Synced  Healthy  Manual      v1.0.0
+yes
+no
+no
+PermissionDenied desc = permission denied: projects, get, platform, sub: reviewer, iat: 2026-12-04T12:50:13Z
+```
+
+![Reviewer permission tests](screenshots/task06-02-reviewer-permission-tests.png)
+
+*The reviewer sees only `tasktracker-dev` and `tasktracker-staging`; `get applications` is `yes`, `sync applications` is `no`, `get logs` is `no`, and reading the `platform` project is denied.*
+
+![Sync refused in the reviewer window](screenshots/task06-03-reviewer-ui-sync-refused.png)
+
+*In the reviewer's browser window, pressing SYNC and then SYNCHRONIZE on `tasktracker-dev` is refused with "permission denied: applications, sync, dso202/tasktracker-dev, sub: reviewer". The "Author" row was hidden in the browser before the capture to keep an email address out of the report.*
+
+Before step 4, a request to the log API for the backend Deployment returned HTTP 403 for the reviewer (`permission denied: logs, get, dso202/tasktracker-dev, sub: reviewer`) and HTTP 200 for admin.
+
+#### Log access granted (step 4)
+
+The policy line was committed and pushed, then the hand applied bootstrap layer was applied again, because `argocd-rbac-cm` is not managed by the root Application:
+
+```bash
+kubectl apply -k bootstrap/argocd --server-side --force-conflicts 2>&1 | grep -E 'argocd-rbac-cm|Warning|error'
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml | grep 'p, reviewer'
+argocd --argocd-context reviewer account can-i get logs 'dso202/tasktracker-dev'
+```
+
+```text
+configmap/argocd-rbac-cm serverside-applied
+    p, reviewer, applications, get, dso202/*, allow
+    p, reviewer, projects, get, dso202, allow
+    p, reviewer, logs, get, dso202/*, allow
+yes
+```
+
+![Logs policy applied](screenshots/task06-04-logs-policy-applied.png)
+
+*The live ConfigMap now holds the logs rule and the answer is `yes` straight away; no restart of the API server was needed.*
+
+The answer was `yes`, but the UI still showed no Pod to open: the `dso202` project whitelist did not include `Pod` or `ReplicaSet`, and Argo CD leaves kinds the project does not permit out of the resource tree. After those two kinds were added to [argocd/projects/dso202.yaml](../argocd/projects/dso202.yaml) and pushed, the root applied the change and the tree of `tasktracker-dev` listed its ReplicaSets and Pods.
+
+![Pod logs in the reviewer window](screenshots/task06-05-reviewer-ui-pod-logs.png)
+
+*The reviewer's browser window shows the LOGS tab of the backend Pod, with `[db] connected` and `[server] listening on :8080`.*
+
+![Reviewer user info](screenshots/task06-06-reviewer-ui-user-info.png)
+
+*The User Info page of the same window confirms that the session belongs to `reviewer`.*
+
+#### CLI back to admin (step 5)
+
+```bash
+unset REVIEWER_PW
+ADMIN_PW="$(argocd admin initial-password -n argocd | head -1)"
+argocd login localhost:8080 --username admin --insecure --password "$ADMIN_PW"
+unset ADMIN_PW
+argocd context
+argocd account get-user-info
+```
+
+```text
+'admin:login' logged in successfully
+Context 'localhost:8080' updated
+CURRENT  NAME            SERVER
+*        localhost:8080  localhost:8080
+         reviewer        localhost:8080
+Logged In: true
+Username: admin
+Issuer: argocd
+Groups:
+```
+
+![CLI back to admin](screenshots/task06-07-cli-back-to-admin.png)
+
+*The current context is `localhost:8080` again, signed in as `admin`, while the `reviewer` context is kept separately.*
+
+### Observation
+
+With `policy.default` empty, the reviewer can do only what `policy.csv` names, and every refusal (sync, logs, the `platform` project) came from Argo CD, not from Kubernetes. The logs rule took effect only after the bootstrap layer was applied again by hand, which shows that this ConfigMap is outside the root's control (Q6). The task also showed that a project whitelist limits what Argo CD shows, not only what it deploys: until `Pod` and `ReplicaSet` were allowed, neither admin nor reviewer could see the Pods of `tasktracker-dev` in Argo CD. The CLI `argocd login` without `--name` would have replaced the admin context, so the reviewer was always used through `--argocd-context reviewer` (answer Q4 in the README).
+
 ## Problems Faced
 
 1. The Assignment 2 ResourceQuota allows only 4 Pods in a namespace. With the database, backend and frontend running, a faulty backend rollout in Task 7 holds four Pods at once (the old and the new backend Pod), and Task 8, Drill 1 scales the backend up by hand, so the original limit left no room. The `pods` value was raised from `"4"` to `"6"` in [platform/dev/quota-and-limits.yaml](../platform/dev/quota-and-limits.yaml) and [platform/staging/quota-and-limits.yaml](../platform/staging/quota-and-limits.yaml), with the reason in each file's header. The CPU and memory values were kept from Assignment 2: a rolling update with the smoke test needs at most 1.75 CPU and about 1.16 GiB of limits, which fits within `limits.cpu: "2"` and `limits.memory: 2Gi`. A third backend replica would need 2.2 CPU of limits, so in Task 8, Drill 1 the quota is still expected to reject it on CPU; `limits.cpu` was deliberately left at the Assignment 2 value.
@@ -1356,3 +1495,5 @@ Dev deployed itself about seven minutes after the push, most of it spent pulling
 5. The dev frontend at `http://localhost:30080` loads but shows "BACKEND UNREACHABLE". The frontend calls `BACKEND_URL` from the browser, and in the cluster that value is the internal name `http://tasktracker-backend:8080`, which the host cannot resolve. The frontend image has no proxy for `/api`. Assignment 1 had the same limit. The CRUD cycle was therefore run with `curl` through a port forwarded backend on host port 8082, as in Assignment 1, and nothing in the cluster or in Git was changed for it.
 6. The brief expects the root Application to stay not `Healthy` until staging has been synced once. On Argo CD v3.5.6 the root showed the staging child as `Missing` while reporting itself `Healthy`. The behaviour was recorded as observed (before and after screenshots in Task 5) and nothing was changed to force the expected state.
 7. During the first staging sync, the screenshot helper passed its wait time to the shell as an extra command, which left a `zsh: command not found` line in the capture. A first sync cannot be repeated, so the image was replaced by `argocd app get tasktracker-staging --show-operation`, which shows the recorded result of that same sync (start and finish time, revision, phase and message).
+8. After the logs rule was enabled in Task 6, `can-i get logs` answered `yes`, but the reviewer still could not see any Pod logs in the UI, and even admin received empty logs for `dso202` Pods through Argo CD. The resource tree of `tasktracker-dev` contained only the six whitelisted kinds, while `sealed-secrets` in the `platform` project showed its ReplicaSets and Pods. Argo CD v3.5.6 leaves child resources whose kind the project does not permit out of the tree, so there was no Pod to open. `ReplicaSet` and `Pod` were added to the `dso202` whitelist with a comment explaining why. This departs from the brief's rule that the whitelist names exactly the kinds the chart renders; both kinds are created by controllers inside the project's own namespaces and are still bounded by the quota, and none of the platform kinds was added.
+9. The screenshot helper for the admin browser window picked the first browser page it found, which once was the reviewer window, and replaced the reviewer's session cookie with the admin one. This was noticed when the page reported `admin` as the user. The helper was changed to skip the reviewer window, the reviewer was signed in again, and only captures that show `sub: reviewer` or `Username: reviewer` are used as reviewer evidence.
