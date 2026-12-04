@@ -1,0 +1,538 @@
+<!--
+=============================================================================
+File        : docs/evidence.md
+Assignment  : DSO202 Assignment 4
+Descriptor  : Unit IV 4.1 to 4.4 - evidence for every task
+Purpose     : The report for the assignment: one section per task, each with
+              the commands that were run, their real output, screenshots, and
+              an observation. No credential value or sealing key appears here.
+=============================================================================
+-->
+
+# DSO202 Assignment 4: GitOps Delivery of the Task Tracker with Argo CD
+
+## Introduction
+
+Assignments 1 to 3 built the three tier Task Tracker (frontend, backend and PostgreSQL), added a quota, limits and RBAC to its namespace, and packaged it as a Helm chart. In each of them a person ran a command to put the application on the cluster. This assignment removes that step. Argo CD runs inside the cluster, reads the desired state from the public repository `https://github.com/tandinomu/dso202-gitops.git`, and keeps the cluster equal to it.
+
+The application is delivered to two environments. Dev (`dso202-dev`) follows the branch `main` and syncs automatically, with prune and self heal, so every merge is deployed within about a minute. Staging (`dso202-staging`) is pinned to a Git tag and syncs only when a person triggers it, so promotion to staging is a reviewed change to the tag followed by a manual sync.
+
+All versions are pinned: Argo CD and the `argocd` command line tool v3.5.6, the Sealed Secrets chart 2.20.0 with controller and `kubeseal` 0.40.0, and the tutor issued images `sarojsanyasi/dso202-frontend`, `sarojsanyasi/dso202-backend` and `sarojsanyasi/dso202-db` at tag `1.0`. Database credentials are kept in Git only as SealedSecrets.
+
+The four GitOps principles (declarative, versioned and immutable, pulled automatically, continuously reconciled) are each shown with evidence from the running system in the task sections, and summarised in the table near the end of this report.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Docker | 29.7.2 |
+| kind | v0.33.0, node image `kindest/node:v1.37.0` |
+| kubectl | v1.37.1 (Kustomize v5.8.1) |
+| Helm | v4.3.0 |
+| Git | 2.54.0 |
+| Argo CD and `argocd` | v3.5.6 |
+| Sealed Secrets chart / controller / `kubeseal` | 2.20.0 / 0.40.0 / 0.40.0 |
+| Cluster | `dso202-gitops` (context `kind-dso202-gitops`), one control plane and two workers |
+| Repository | `https://github.com/tandinomu/dso202-gitops.git` |
+| Commit SHA of `main` at submission | recorded at submission |
+| Tags | recorded at submission |
+
+## Task 1: Repository, Chart Contract and Cluster
+
+### Goal
+
+The repository is assembled from the earlier assignments and the Helm chart is adjusted so that Argo CD can deliver it. The task proves that the chart meets the chart contract C1 to C11, that the tools are at the pinned versions, and that a new cluster exists with host port 30080 mapped.
+
+### What was done
+
+The repository was created on GitHub and `.gitignore` ([.gitignore](../.gitignore), Listing 1) was committed first, before any other file. The history was then built one logical change per commit:
+
+```bash
+git log --oneline --reverse
+```
+
+```text
+1c091fa Add .gitignore to keep sealing keys and plaintext Secrets out of Git
+ca4d10b Add kind cluster configuration from Practical 1
+9508f76 Add Task Tracker chart from Assignment 3, adjusted to the chart contract
+890b671 Add dev and staging values files with baseline image tags 1.0
+bb177aa Add Assignment 2 quota and limits for dev and staging
+44e4d9c Add Assignment 2 read-only RBAC for dev and staging
+65e5ace Add README with purpose, environments and pinned versions
+```
+
+The files added in this task are:
+
+| File | Source and change |
+|---|---|
+| [cluster/kind-cluster.yaml](../cluster/kind-cluster.yaml) | The Practical 1 configuration. The cluster name is `dso202-gitops`. The pinned node image lines were removed, as the Practical 1 comment instructs for kind releases newer than v0.32.0. Host port 30080 stays mapped. |
+| [charts/tasktracker/](../charts/tasktracker/) | The Assignment 3 chart, adjusted to the contract below. The images, ports, variable names and database name are the ones used in Assignment 1. |
+| [environments/dev/values.yaml](../environments/dev/values.yaml) | Image tags `1.0`, one replica per tier, NodePort 30080, `existingSecret`. |
+| [environments/staging/values.yaml](../environments/staging/values.yaml) | The same keys with NodePort 30081. |
+| [platform/dev/quota-and-limits.yaml](../platform/dev/quota-and-limits.yaml), [platform/staging/quota-and-limits.yaml](../platform/staging/quota-and-limits.yaml) | The Assignment 2 ResourceQuota and LimitRange with the original values, namespace changed. |
+| [platform/dev/rbac.yaml](../platform/dev/rbac.yaml), [platform/staging/rbac.yaml](../platform/staging/rbac.yaml) | The Assignment 2 ServiceAccount, Role and RoleBinding, namespace changed. |
+
+The chart contract and where each requirement is satisfied:
+
+| # | Requirement | Where it is satisfied (file and key) |
+|---|---|---|
+| C1 | Image repository and tag are values | `values.yaml`: `database.image.repository`, `backend.image.repository`, `frontend.image.repository`; `environments/<env>/values.yaml`: `<tier>.image.tag`. Templates build the image from these values and use `required`, so no tag is written in a template. |
+| C2 | Per tier configuration from values | `values.yaml`: `database.env`, `backend.env` (`DB_HOST`, `DB_PORT`, `DB_NAME`, `APP_PORT`, `CORS_ORIGIN`), `frontend.env` (`BACKEND_URL`). Each map is rendered into a ConfigMap and loaded with `envFrom`, so a new variable is a values change only. |
+| C3 | No Secret rendered, credentials from `existingSecret` | `values.yaml` and both environment files: `existingSecret: tasktracker-credentials`. `secretKeyRef` in `templates/database.yaml` and `templates/backend.yaml`. |
+| C4 | Readiness probes on all three tiers | `templates/database.yaml` (`pg_isready`), `templates/backend.yaml` (`GET /api/status` from `backend.readinessPath`), `templates/frontend.yaml` (`GET /`). |
+| C5 | Sync waves 0, 1, 2 | `argocd.argoproj.io/sync-wave`: `"0"` on the StatefulSet in `templates/database.yaml`, `"1"` on the Deployment in `templates/backend.yaml`, `"2"` on the Deployment in `templates/frontend.yaml`. |
+| C6 | `progressDeadlineSeconds: 120` | `values.yaml`: `rollout.progressDeadlineSeconds`, used by both Deployments. |
+| C7 | Requests and limits on every container | `values.yaml`: `database.resources`, `backend.resources`, `frontend.resources`. |
+| C8 | No Namespace, ResourceQuota, LimitRange, Role or RoleBinding | The chart renders only the kinds listed below. These objects live in `platform/<env>/`. |
+| C9 | Ingress disabled by default | The chart has no Ingress template. |
+| C10 | Frontend NodePort, port number as a value | `values.yaml`: `frontend.service.type: NodePort`; `environments/dev/values.yaml`: `frontend.service.nodePort: 30080`; `environments/staging/values.yaml`: `frontend.service.nodePort: 30081`. |
+| C11 | `helm lint` clean, `helm template` works for both environments | Output below. |
+
+### Commands and output
+
+#### Tool check (section 3.2)
+
+```bash
+docker version --format '{{.Server.Version}}'
+kind version
+kubectl version --client
+helm version --short
+git --version
+argocd version --client
+kubeseal --version
+```
+
+```text
+29.7.2
+kind v0.33.0 go1.27.0 darwin/arm64
+Client Version: v1.37.1
+Kustomize Version: v5.8.1
+v4.3.0+gbec5b06
+git version 2.54.0 (Apple Git-157)
+argocd: v3.5.6+c2b1e30
+  BuildDate: 2026-10-20T19:01:52Z
+  GitCommit: c2b1e3017e2cec86b122172e861dcd026453ae44
+  GitTreeState: clean
+  GoVersion: go1.26.10
+  Compiler: gc
+  Platform: darwin/arm64
+kubeseal version: 0.40.0
+```
+
+![Tool check](screenshots/task01-01-tool-check.png)
+
+*Every tool runs. Argo CD's command line tool is v3.5.6 and `kubeseal` is 0.40.0, matching the pinned versions; both were installed from their release pages and checked against the published SHA-256 checksums.*
+
+#### Sealed Secrets chart version
+
+The repository was first added earlier in this task. The commands were run again for the screenshot, so `helm repo add` reports that it already exists.
+
+```bash
+helm repo add sealed-secrets https://bitnami.github.io/sealed-secrets
+helm repo update
+helm search repo sealed-secrets/sealed-secrets --versions | head -5
+```
+
+```text
+"sealed-secrets" already exists with the same configuration, skipping
+Hang tight while we grab the latest from your chart repositories...
+...Successfully got an update from the "kong" chart repository
+...Successfully got an update from the "sealed-secrets" chart repository
+...Successfully got an update from the "hashicorp" chart repository
+...Successfully got an update from the "argo" chart repository
+Update Complete. ⎈Happy Helming!⎈
+NAME                         	CHART VERSION	APP VERSION	DESCRIPTION
+sealed-secrets/sealed-secrets	2.22.0       	0.41.2     	Helm chart for the sealed-secrets controller.
+sealed-secrets/sealed-secrets	2.21.0       	0.41.2     	Helm chart for the sealed-secrets controller.
+sealed-secrets/sealed-secrets	2.20.0       	0.40.0     	Helm chart for the sealed-secrets controller.
+sealed-secrets/sealed-secrets	2.19.3       	0.39.1     	Helm chart for the sealed-secrets controller.
+```
+
+![Sealed Secrets chart 2.20.0 listed](screenshots/task01-02-sealed-secrets-chart-2-20-0.png)
+
+*The Helm repository lists the pinned chart 2.20.0 with controller version 0.40.0.*
+
+#### helm lint for both environments
+
+```bash
+helm lint charts/tasktracker -f environments/dev/values.yaml
+helm lint charts/tasktracker -f environments/staging/values.yaml
+```
+
+```text
+==> Linting charts/tasktracker
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting charts/tasktracker
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+![helm lint for dev and staging](screenshots/task01-03-helm-lint-dev-staging.png)
+
+*Both values files lint with no errors; the only message is the informational icon note.*
+
+#### Kinds rendered by the chart
+
+```bash
+helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | grep '^kind:' | sort | uniq -c
+helm template tasktracker charts/tasktracker -f environments/staging/values.yaml | grep -c '^kind:'
+```
+
+```text
+   3 kind: ConfigMap
+   2 kind: Deployment
+   3 kind: Service
+   1 kind: ServiceAccount
+   1 kind: StatefulSet
+10
+```
+
+![Kinds rendered by the chart](screenshots/task01-04-chart-rendered-kinds.png)
+
+*Dev renders ten objects of five namespaced kinds, with no Secret, Namespace, ResourceQuota, LimitRange, Role or RoleBinding; staging renders the same ten objects.*
+
+#### Cluster
+
+The clusters from the earlier assignments were still present and one of them held host port 30080. Their containers were stopped with `docker stop` instead of deleting the clusters, which frees the port while keeping the earlier work.
+
+```bash
+kind get clusters
+docker ps -a --filter name=dso202 --format '{{.Names}}   {{.Status}}'
+```
+
+```text
+dso202
+dso202-p2
+dso202-control-plane   Exited (137) 27 minutes ago
+dso202-worker2   Exited (130) 27 minutes ago
+dso202-worker   Exited (130) 27 minutes ago
+dso202-p2-control-plane   Exited (137) 27 minutes ago
+```
+
+![Earlier clusters stopped](screenshots/task01-05-old-clusters-stopped.png)
+
+*The earlier clusters exist but their containers are stopped, so port 30080 is free.*
+
+```bash
+kind create cluster --name dso202-gitops --config cluster/kind-cluster.yaml
+```
+
+```text
+Creating cluster "dso202-gitops" ...
+ ✓ Ensuring node image (kindest/node:v1.37.0) 🖼️
+ ✓ Preparing nodes 📦 📦 📦
+ ✓ Writing configuration 📜
+ ✓ Starting control-plane 🕹️
+ ✓ Installing CNI 🔌
+ ✓ Installing StorageClass 💾
+ ✓ Joining worker nodes 🚜
+Set kubectl context to "kind-dso202-gitops"
+You can now use your cluster with:
+
+kubectl cluster-info --context kind-dso202-gitops
+
+Not sure what to do next? 😅  Check out https://kind.sigs.k8s.io/docs/user/quick-start/
+```
+
+![kind create cluster](screenshots/task01-06-kind-create-cluster.png)
+
+*The cluster `dso202-gitops` is created from the repository's kind configuration.*
+
+```bash
+kubectl config current-context
+kubectl get nodes
+docker ps --filter name=dso202-gitops --format '{{.Names}}   {{.Ports}}'
+```
+
+```text
+kind-dso202-gitops
+NAME            STATUS   ROLES           AGE     VERSION
+control-plane   Ready    control-plane   5m37s   v1.37.0
+worker-node-1   Ready    <none>          5m23s   v1.37.0
+worker-node-2   Ready    <none>          5m23s   v1.37.0
+dso202-gitops-control-plane   127.0.0.1:30080->30080/tcp, 127.0.0.1:57999->6443/tcp
+dso202-gitops-worker
+dso202-gitops-worker2
+```
+
+![Nodes and port mapping](screenshots/task01-07-nodes-and-port-30080.png)
+
+*The context is `kind-dso202-gitops`, all three nodes are Ready, and host port 30080 is mapped on the control plane node.*
+
+### Observation
+
+The chart passes `helm lint` for both environments and renders exactly five kinds: ConfigMap, Deployment, Service, ServiceAccount and StatefulSet. The `Job` kind joins this list in Task 5, when the smoke test hook is added, and the project whitelist in Task 3 is built from this list. Because the chart renders no Secret and no platform kinds, the workload project can later be restricted to namespaced workload kinds only. The new cluster maps host port 30080, which the dev frontend NodePort uses in Task 5.
+
+## Task 2: Install Argo CD Declaratively
+
+### Goal
+
+Argo CD is installed from pinned, declarative files in the repository rather than from a command typed by hand. The task proves that the installation itself is versioned: the exact release and every local setting are files in Git.
+
+### What was done
+
+Four files were added under `bootstrap/argocd/`, exactly as Listings 2 to 5:
+
+| File | Purpose |
+|---|---|
+| [bootstrap/argocd/namespace.yaml](../bootstrap/argocd/namespace.yaml) | The `argocd` namespace, which the upstream manifest does not create. |
+| [bootstrap/argocd/kustomization.yaml](../bootstrap/argocd/kustomization.yaml) | Pulls the upstream `install.yaml` pinned to tag `v3.5.6`, places every namespaced object in `argocd`, and applies the two patches. |
+| [bootstrap/argocd/argocd-cm-patch.yaml](../bootstrap/argocd/argocd-cm-patch.yaml) | Polling every 60 seconds with 10 seconds of jitter, the `reviewer` account, and the health check for Application resources. |
+| [bootstrap/argocd/argocd-rbac-cm-patch.yaml](../bootstrap/argocd/argocd-rbac-cm-patch.yaml) | An empty default role and read access for `reviewer` to the `dso202` project only. |
+
+The result was rendered and checked before anything was applied, then applied with server side apply.
+
+### Commands and output
+
+#### Render checks (step 2)
+
+```bash
+kubectl kustomize bootstrap/argocd | grep -E '^kind: (Deployment|StatefulSet)$' | sort | uniq -c
+kubectl kustomize bootstrap/argocd | grep 'image:' | sort -u
+```
+
+```text
+   6 kind: Deployment
+   1 kind: StatefulSet
+        image: ghcr.io/dexidp/dex:v2.45.1
+        image: public.ecr.aws/docker/library/redis:8.2.3-alpine
+        image: quay.io/argoproj/argocd:v3.5.6
+```
+
+![Render checks](screenshots/task02-01-kustomize-render-checks.png)
+
+*The render contains 6 Deployments and 1 StatefulSet, and its images come from ghcr.io, public.ecr.aws and quay.io, with Argo CD at v3.5.6.*
+
+```bash
+kubectl kustomize bootstrap/argocd | grep -E '^  namespace:' | sort | uniq -c
+```
+
+```text
+  59   namespace: argocd
+```
+
+![Every namespaced object in argocd](screenshots/task02-02-objects-in-argocd-namespace.png)
+
+*All 59 namespaced objects in the render are placed in the `argocd` namespace.*
+
+#### Server side apply (step 3)
+
+The output of the apply is 60 lines long, so it was saved to `argocd-apply.log` (ignored by Git through the `*.log` rule) and is shown in two parts.
+
+```bash
+kubectl apply -k bootstrap/argocd --server-side --force-conflicts > argocd-apply.log 2>&1; echo "exit code: $?"
+wc -l < argocd-apply.log
+git check-ignore -v argocd-apply.log
+```
+
+```text
+exit code: 0
+      60
+.gitignore:18:*.log	argocd-apply.log
+```
+
+![Server side apply](screenshots/task02-03-apply-server-side.png)
+
+*The server side apply finished with exit code 0 and produced 60 lines of output.*
+
+```bash
+sed -n '1,30p' argocd-apply.log
+```
+
+```text
+namespace/argocd serverside-applied
+customresourcedefinition.apiextensions.k8s.io/applications.argoproj.io serverside-applied
+customresourcedefinition.apiextensions.k8s.io/applicationsets.argoproj.io serverside-applied
+customresourcedefinition.apiextensions.k8s.io/appprojects.argoproj.io serverside-applied
+serviceaccount/argocd-application-controller serverside-applied
+serviceaccount/argocd-applicationset-controller serverside-applied
+serviceaccount/argocd-dex-server serverside-applied
+serviceaccount/argocd-notifications-controller serverside-applied
+serviceaccount/argocd-redis serverside-applied
+serviceaccount/argocd-repo-server serverside-applied
+serviceaccount/argocd-server serverside-applied
+role.rbac.authorization.k8s.io/argocd-application-controller serverside-applied
+role.rbac.authorization.k8s.io/argocd-applicationset-controller serverside-applied
+role.rbac.authorization.k8s.io/argocd-dex-server serverside-applied
+role.rbac.authorization.k8s.io/argocd-notifications-controller serverside-applied
+role.rbac.authorization.k8s.io/argocd-redis serverside-applied
+role.rbac.authorization.k8s.io/argocd-server serverside-applied
+clusterrole.rbac.authorization.k8s.io/argocd-application-controller serverside-applied
+clusterrole.rbac.authorization.k8s.io/argocd-applicationset-controller serverside-applied
+clusterrole.rbac.authorization.k8s.io/argocd-server serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-application-controller serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-applicationset-controller serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-dex-server serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-notifications-controller serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-redis serverside-applied
+rolebinding.rbac.authorization.k8s.io/argocd-server serverside-applied
+clusterrolebinding.rbac.authorization.k8s.io/argocd-application-controller serverside-applied
+clusterrolebinding.rbac.authorization.k8s.io/argocd-applicationset-controller serverside-applied
+clusterrolebinding.rbac.authorization.k8s.io/argocd-server serverside-applied
+configmap/argocd-cm serverside-applied
+```
+
+![Apply output part 1](screenshots/task02-04-apply-output-1.png)
+
+*Part 1: the namespace, the three CRDs, the ServiceAccounts, Roles, ClusterRoles and their bindings, and `argocd-cm`.*
+
+```bash
+sed -n '31,60p' argocd-apply.log
+```
+
+```text
+configmap/argocd-cmd-params-cm serverside-applied
+configmap/argocd-gpg-keys-cm serverside-applied
+configmap/argocd-notifications-cm serverside-applied
+configmap/argocd-rbac-cm serverside-applied
+configmap/argocd-ssh-known-hosts-cm serverside-applied
+configmap/argocd-tls-certs-cm serverside-applied
+secret/argocd-notifications-secret serverside-applied
+secret/argocd-secret serverside-applied
+service/argocd-applicationset-controller serverside-applied
+service/argocd-dex-server serverside-applied
+service/argocd-metrics serverside-applied
+service/argocd-notifications-controller-metrics serverside-applied
+service/argocd-redis serverside-applied
+service/argocd-repo-server serverside-applied
+service/argocd-server serverside-applied
+service/argocd-server-metrics serverside-applied
+deployment.apps/argocd-applicationset-controller serverside-applied
+deployment.apps/argocd-dex-server serverside-applied
+deployment.apps/argocd-notifications-controller serverside-applied
+deployment.apps/argocd-redis serverside-applied
+deployment.apps/argocd-repo-server serverside-applied
+deployment.apps/argocd-server serverside-applied
+statefulset.apps/argocd-application-controller serverside-applied
+networkpolicy.networking.k8s.io/argocd-application-controller-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-applicationset-controller-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-dex-server-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-notifications-controller-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-redis-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-repo-server-network-policy serverside-applied
+networkpolicy.networking.k8s.io/argocd-server-network-policy serverside-applied
+```
+
+![Apply output part 2](screenshots/task02-05-apply-output-2.png)
+
+*Part 2: the other ConfigMaps and Secrets, the Services, the six Deployments, the StatefulSet and the NetworkPolicies.*
+
+#### Components ready (step 4)
+
+```bash
+kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
+kubectl rollout status statefulset/argocd-application-controller -n argocd --timeout=300s
+kubectl get pods -n argocd
+kubectl get crd | grep argoproj.io
+```
+
+```text
+deployment.apps/argocd-applicationset-controller condition met
+deployment.apps/argocd-dex-server condition met
+deployment.apps/argocd-notifications-controller condition met
+deployment.apps/argocd-redis condition met
+deployment.apps/argocd-repo-server condition met
+deployment.apps/argocd-server condition met
+partitioned roll out complete: 1 new pods have been updated...
+NAME                                                READY   STATUS    RESTARTS      AGE
+argocd-application-controller-0                     1/1     Running   0             24m
+argocd-applicationset-controller-86bcdc46cf-cvt4x   1/1     Running   0             24m
+argocd-dex-server-7f65987db5-6wxfd                  1/1     Running   1 (66s ago)   24m
+argocd-notifications-controller-6885f68ddd-8nlgx    1/1     Running   0             24m
+argocd-redis-7d5d5cb5b6-zqxx4                       1/1     Running   0             24m
+argocd-repo-server-7f4759f94-mxmcg                  1/1     Running   0             24m
+argocd-server-777cfb8fc4-nnndm                      1/1     Running   0             24m
+applications.argoproj.io      Namespaced   v1alpha1(storage)   2026-12-04T08:05:19Z
+applicationsets.argoproj.io   Namespaced   v1alpha1(storage)   2026-12-04T08:05:19Z
+appprojects.argoproj.io       Namespaced   v1alpha1(storage)   2026-12-04T08:05:19Z
+```
+
+![Pods running and CRDs](screenshots/task02-06-pods-running-and-crds.png)
+
+*Seven Argo CD Pods are Running and the three CRDs `applications`, `applicationsets` and `appprojects` exist.*
+
+#### Local settings applied (step 6)
+
+```bash
+kubectl get configmap argocd-cm -n argocd -o yaml | grep -E 'timeout.reconciliation|accounts.reviewer'
+kubectl get configmap argocd-cm -n argocd -o yaml | grep 'health.argoproj.io_Application'
+kubectl get configmap argocd-rbac-cm -n argocd -o yaml | grep -E 'policy.default|p, reviewer'
+```
+
+```text
+  accounts.reviewer: login
+  timeout.reconciliation: 60s
+  timeout.reconciliation.jitter: 10s
+  resource.customizations.health.argoproj.io_Application: |
+    p, reviewer, applications, get, dso202/*, allow
+    p, reviewer, projects, get, dso202, allow
+    # p, reviewer, logs, get, dso202/*, allow
+  policy.default: ""
+```
+
+![argocd-cm and argocd-rbac-cm settings](screenshots/task02-07-argocd-cm-settings.png)
+
+*The polling interval, the reviewer account and the Application health check are present in `argocd-cm`, and the reviewer policies in `argocd-rbac-cm`, with the logs rule still commented out.*
+
+#### Sign in and version (steps 5 and 6)
+
+The port forward runs in its own terminal window:
+
+```bash
+kubectl port-forward svc/argocd-server -n argocd 8080:443
+```
+
+The initial admin password is read into a shell variable instead of being printed, so it does not appear on screen, and the variable is removed after use.
+
+```bash
+ADMIN_PW="$(argocd admin initial-password -n argocd | head -1)"
+argocd login localhost:8080 --username admin --insecure --password "$ADMIN_PW"
+unset ADMIN_PW
+argocd version
+```
+
+```text
+'admin:login' logged in successfully
+Context 'localhost:8080' updated
+argocd: v3.5.6+c2b1e30
+  BuildDate: 2026-10-20T19:01:52Z
+  GitCommit: c2b1e3017e2cec86b122172e861dcd026453ae44
+  GitTreeState: clean
+  GoVersion: go1.26.10
+  Compiler: gc
+  Platform: darwin/arm64
+argocd-server: v3.5.6
+  BuildDate: 2026-10-20T18:33:20Z
+  GitCommit: c2b1e3017e2cec86b122172e861dcd026453ae44
+  GitTreeState: clean
+  GitTag: v3.5.6
+  GoVersion: go1.26.10
+  Compiler: gc
+  Platform: linux/arm64
+  Kustomize Version: v5.8.1 2026-02-09T16:15:27Z
+  Helm Version: v4.2.1+gd591a19
+  Kubectl Version: v0.36.1
+  Jsonnet Version: v0.22.0
+```
+
+![argocd login and version](screenshots/task02-08-argocd-login-and-version.png)
+
+*The admin login succeeds and both the command line tool and the server report v3.5.6.*
+
+![Argo CD UI after sign in](screenshots/task02-09-argocd-ui-after-sign-in.png)
+
+*The Argo CD web UI at `https://localhost:8080` after signing in as admin. It shows version v3.5.6 and no applications yet; the browser marks the page Not Secure because the server uses a self signed certificate.*
+
+### Observation
+
+The rendered output matched the brief before anything was applied: six Deployments, one StatefulSet, every namespaced object in `argocd`, and only `ghcr.io`, `public.ecr.aws` and `quay.io` images. Server side apply was used because the ApplicationSet CRD is too large for the annotation that client side apply writes. The three local settings and the reviewer policies are visible in the live ConfigMaps, which shows that the patches in Git were applied over the upstream manifest without copying it. Because the release tag and every setting are files in the repository, the installation is versioned and can be repeated exactly (principle 2).
+
+
+## Problems Faced
+
+1. The Assignment 2 ResourceQuota allows only 4 Pods in a namespace. With the database, backend and frontend running, a faulty backend rollout in Task 7 holds four Pods at once (the old and the new backend Pod), and Task 8, Drill 1 scales the backend up by hand, so the original limit left no room. The `pods` value was raised from `"4"` to `"6"` in [platform/dev/quota-and-limits.yaml](../platform/dev/quota-and-limits.yaml) and [platform/staging/quota-and-limits.yaml](../platform/staging/quota-and-limits.yaml), with the reason in each file's header. The CPU and memory values were kept from Assignment 2: a rolling update with the smoke test needs at most 1.75 CPU and about 1.16 GiB of limits, which fits within `limits.cpu: "2"` and `limits.memory: 2Gi`. A third backend replica would need 2.2 CPU of limits, so in Task 8, Drill 1 the quota is still expected to reject it on CPU; `limits.cpu` was deliberately left at the Assignment 2 value.
+2. During the Argo CD installation, `argocd-server` stayed in `CreateContainerConfigError` for about 16 minutes with the message `secret "argocd-redis" not found`. The Secret is created by the `secret-init` init container of the Redis Pod (`argocd admin redis-initial-password`). On the slow network all Pods waited about seven minutes for the 211 MB `quay.io/argoproj/argocd:v3.5.6` image, and `argocd-server` received it two seconds before the Redis init container ran, so the Secret did not exist yet. The kubelet pulls one image at a time per node and the upstream manifest uses `imagePullPolicy: Always`, so the retry waited behind the Redis and Dex image pulls on the same node. Once those finished, the container was created and started without any change. Nothing in `bootstrap/argocd` was involved: the two patches touch only `argocd-cm` and `argocd-rbac-cm`.
+3. The Dex Pod restarted once with `server.secretkey is missing`. The key is written into `argocd-secret` by `argocd-server` on its first start, and Dex started before that happened. After the restart the key existed and Dex stayed Running.
