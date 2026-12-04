@@ -48,6 +48,7 @@ Dev receives every change straight away. Staging only changes when its tag is mo
 | Helm | same as Assignment 3 |
 | App images | tags 1.0 and 1.1 issued by the tutor |
 | Smoke test | `busybox:1.37` |
+| Repo server git limit | `ARGOCD_EXEC_TIMEOUT` set to `10m` by `bootstrap/argocd/repo-server-exec-timeout-patch.yaml`, so slow links can still fetch the repo |
 
 ## Rebuild everything from scratch
 
@@ -63,7 +64,7 @@ kind create cluster --name dso202-gitops --config cluster/kind-cluster.yaml
 kubectl create namespace sealed-secrets
 kubectl apply -f ../dso202-keys/sealing-key.backup.yaml
 
-# install Argo CD
+# install Argo CD (includes the 10m repo server git limit from bootstrap/argocd)
 kubectl apply -k bootstrap/argocd --server-side --force-conflicts
 kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
 kubectl rollout status statefulset/argocd-application-controller -n argocd --timeout=300s
