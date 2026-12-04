@@ -2,15 +2,19 @@
 # File        : platform/dev/quota-and-limits.yaml
 # Assignment  : DSO202 Assignment 4 (objects from Assignment 2)
 # Descriptor  : Unit I 1.5.3 - ResourceQuota and LimitRange; Unit II 2.1
-# Purpose     : The Assignment 2 quota and default limits, unchanged except for
-#               the namespace (dso202-dev). Delivered by the platform-dev
-#               Application; the dso202 project cannot create or change them.
+# Purpose     : The Assignment 2 quota and default limits for dso202-dev,
+#               with the one change described below. Delivered by the
+#               platform-dev Application; the dso202 project cannot create
+#               or change them.
 #
-# Headroom with the chart's resources: database, backend and frontend run as
-# three Pods; a rolling update or the smoke-test Job adds a fourth, which
-# fits 'pods: "4"'. Limits in the worst case are 1.75 CPU and about 1.2 GiB.
-# Scaling the backend to 3 replicas by hand (Task 8) exceeds the Pod count, so
-# the quota rejects the extra Pod; self-heal still restores one replica.
+# Change from Assignment 2: 'pods' is raised from "4" to "6". A faulty
+# rollout (Task 7) holds four Pods at once and Task 8, Drill 1 scales the
+# backend by hand, so "4" left no room. Every other value is unchanged.
+#
+# Fit with the chart's resources (limits): steady state 3 Pods, 1.2 CPU,
+# 896Mi; a rolling update with the smoke test 5 Pods, 1.75 CPU, 1.16Gi.
+# A third backend replica (Drill 1) would need 2.2 CPU, so 'limits.cpu: "2"'
+# still rejects it while the Pod count allows it.
 # =============================================================================
 apiVersion: v1
 kind: ResourceQuota
@@ -19,7 +23,7 @@ metadata:
   namespace: dso202-dev
 spec:
   hard:
-    pods: "4"
+    pods: "6"
     requests.cpu: "1"
     requests.memory: 1Gi
     limits.cpu: "2"
