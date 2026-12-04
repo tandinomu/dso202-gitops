@@ -1,0 +1,42 @@
+# =============================================================================
+# File        : platform/dev/rbac.yaml
+# Assignment  : DSO202 Assignment 4 (objects from Assignment 2)
+# Descriptor  : Unit II 2.3 - Kubernetes RBAC (ServiceAccount, Role, RoleBinding)
+# Purpose     : The Assignment 2 read-only identity, unchanged except for the
+#               namespace (dso202-dev). This is Kubernetes RBAC (who may call
+#               the Kubernetes API), not Argo CD RBAC, which is configured in
+#               bootstrap/argocd/argocd-rbac-cm-patch.yaml.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dso202-viewer
+  namespace: dso202-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dso202-pod-and-service-reader
+  namespace: dso202-dev
+rules:
+  # Read only: no create, update or delete. Secrets are deliberately absent.
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dso202-viewer-binding
+  namespace: dso202-dev
+subjects:
+  - kind: ServiceAccount
+    name: dso202-viewer
+    namespace: dso202-dev
+roleRef:
+  kind: Role
+  name: dso202-pod-and-service-reader
+  apiGroup: rbac.authorization.k8s.io
