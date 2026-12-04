@@ -531,8 +531,171 @@ argocd-server: v3.5.6
 The rendered output matched the brief before anything was applied: six Deployments, one StatefulSet, every namespaced object in `argocd`, and only `ghcr.io`, `public.ecr.aws` and `quay.io` images. Server side apply was used because the ApplicationSet CRD is too large for the annotation that client side apply writes. The three local settings and the reviewer policies are visible in the live ConfigMaps, which shows that the patches in Git were applied over the upstream manifest without copying it. Because the release tag and every setting are files in the repository, the installation is versioned and can be repeated exactly (principle 2).
 
 
+## Task 3: AppProjects and the Root Application
+
+### Goal
+
+Two boundaries are created: the `platform` project for administrator level objects and the `dso202` project for the workloads. A single root Application is then the only Argo CD object created by hand; from this point every other project and Application is a file in `argocd/`.
+
+### What was done
+
+| File | Purpose |
+|---|---|
+| [bootstrap/root/platform-project.yaml](../bootstrap/root/platform-project.yaml) | Listing 6. The broad administrator project, applied by hand because the root belongs to it. |
+| [bootstrap/root/root-app.yaml](../bootstrap/root/root-app.yaml) | Listing 7. The root Application, which watches `argocd/` on `main` with `recurse: true`, automated sync, prune and self heal. |
+| [argocd/projects/dso202.yaml](../argocd/projects/dso202.yaml) | Listing 8. The workload project: one repository, the two `dso202-*` namespaces, no cluster scoped kinds and six namespaced kinds. |
+| [bootstrap/argocd/repo-server-exec-timeout-patch.yaml](../bootstrap/argocd/repo-server-exec-timeout-patch.yaml) | A longer git fetch limit for the repo server, added because the first sync could not finish on a slow network (Problems Faced, item 4). |
+
+`<github-username>` was replaced with `tandinomu` in the three listings, so the repository URL `https://github.com/tandinomu/dso202-gitops.git` is written identically everywhere. The files were committed and pushed to `main` before the root was applied, because the root reads `argocd/` from GitHub, not from the local folder.
+
+### Commands and output
+
+#### Whitelist compared with the chart (step 1)
+
+```bash
+helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | grep '^kind:' | sort -u
+sed -n '/clusterResourceWhitelist:/p; /namespaceResourceWhitelist:/,$p' argocd/projects/dso202.yaml
+```
+
+```text
+kind: ConfigMap
+kind: Deployment
+kind: Service
+kind: ServiceAccount
+kind: StatefulSet
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: apps
+      kind: StatefulSet
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: ServiceAccount
+    - group: batch
+      kind: Job
+```
+
+![Whitelist compared with the chart kinds](screenshots/task03-01-whitelist-vs-chart-kinds.png)
+
+*The chart renders five kinds, and each one is in the whitelist. The sixth entry, `Job`, is the PostSync smoke test added in Task 5. No cluster scoped kind is allowed.*
+
+The final whitelist is exactly the one in Listing 8. No kind was added, because the chart renders no further namespaced kind; the database uses a `volumeClaimTemplate` inside the StatefulSet, so no separate `PersistentVolumeClaim` is rendered. `Namespace`, `ResourceQuota`, `LimitRange`, `Role`, `RoleBinding` and `SealedSecret` are absent, as the brief requires.
+
+#### Root applied (step 4)
+
+```bash
+kubectl apply -f bootstrap/root
+```
+
+```text
+appproject.argoproj.io/platform created
+Warning: metadata.finalizers: "resources-finalizer.argocd.argoproj.io": prefer a domain-qualified finalizer name including a path (/) to avoid accidental conflicts with other finalizer writers
+application.argoproj.io/root created
+```
+
+![bootstrap/root applied](screenshots/task03-02-apply-bootstrap-root.png)
+
+*The `platform` project and the `root` Application are created. These are the last Argo CD objects created by hand.*
+
+#### Repo server fetch limit
+
+The root first stayed at `Unknown` with `context deadline exceeded`, because the repo server could not fetch the repository from GitHub within its 90 second limit on the slow network (Problems Faced, item 4). The patch was committed and pushed, and the Task 2 bootstrap was applied again:
+
+```bash
+kubectl apply -k bootstrap/argocd --server-side --force-conflicts 2>&1 | grep -E 'repo-server|Warning|error'
+kubectl rollout status deployment/argocd-repo-server -n argocd --timeout=600s
+kubectl get deployment argocd-repo-server -n argocd -o yaml | grep -A1 'name: ARGOCD_EXEC_TIMEOUT'
+```
+
+```text
+serviceaccount/argocd-repo-server serverside-applied
+service/argocd-repo-server serverside-applied
+deployment.apps/argocd-repo-server serverside-applied
+networkpolicy.networking.k8s.io/argocd-repo-server-network-policy serverside-applied
+deployment "argocd-repo-server" successfully rolled out
+        - name: ARGOCD_EXEC_TIMEOUT
+          value: 10m
+```
+
+![Bootstrap applied again with the repo server limit](screenshots/task03-03-reapply-repo-server-timeout.png)
+
+*The repo server runs with `ARGOCD_EXEC_TIMEOUT` set to `10m`. After a hard refresh the root synced within about a minute.*
+
+#### Result (step 5)
+
+```bash
+kubectl get appproject,application -n argocd
+argocd app get root
+```
+
+```text
+NAME                              AGE
+appproject.argoproj.io/default    160m
+appproject.argoproj.io/dso202     19s
+appproject.argoproj.io/platform   50m
+
+NAME                           SYNC STATUS   HEALTH STATUS
+application.argoproj.io/root   Synced        Healthy
+Name:               argocd/root
+Project:            platform
+Server:             https://kubernetes.default.svc
+Namespace:          argocd
+URL:                https://localhost:8080/applications/root
+Source:
+- Repo:             https://github.com/tandinomu/dso202-gitops.git
+  Target:           main
+  Path:             argocd
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (a623456)
+Health Status:      Healthy
+
+GROUP        KIND        NAMESPACE  NAME    STATUS  HEALTH  HOOK  MESSAGE
+argoproj.io  AppProject  argocd     dso202  Synced                appproject.argoproj.io/dso202 created
+```
+
+![Projects and the root Application](screenshots/task03-04-projects-and-root-synced.png)
+
+*The three projects `default`, `dso202` and `platform` exist. The root is `Synced` to `main (a623456)` and `Healthy`, and its resource list contains the `dso202` AppProject with the message "created".*
+
+```bash
+argocd proj get dso202
+```
+
+```text
+Name:                        dso202
+Description:                 Task Tracker workloads for the dev and staging environments
+Destinations:                https://kubernetes.default.svc,dso202-dev
+                             https://kubernetes.default.svc,dso202-staging
+Repositories:                https://github.com/tandinomu/dso202-gitops.git
+Source Namespaces:           <none>
+Scoped Repositories:         <none>
+Allowed Cluster Resources:   <none>
+Scoped Clusters:             <none>
+Denied Namespaced Resources: <none>
+Signature keys:              <none>
+Orphaned Resources:          disabled
+```
+
+![argocd proj get dso202](screenshots/task03-05-argocd-proj-get-dso202.png)
+
+*The `dso202` project allows one repository and the two `dso202-*` namespaces, and no cluster resources.*
+
+![Root Application resource tree](screenshots/task03-06-root-resource-tree-ui.png)
+
+*The root Application's resource tree in the UI: `root` is Synced and Healthy, and its only child is the `dso202` AppProject. No Application exists in the `default` project.*
+
+### Observation
+
+The `dso202` project is 19 seconds old while `platform` is 50 minutes old, and it appears in the root's resource list with the message "created". This shows that it was created by the root from Git, not by hand. The root is `Healthy` straight away because `argocd/applications/` does not exist yet; adding a file there in Tasks 4 and 5 is how the next Applications are created. The `platform` project has to be applied by hand because the root Application belongs to it and cannot create the project it depends on (answer Q1 in the README).
+
 ## Problems Faced
 
 1. The Assignment 2 ResourceQuota allows only 4 Pods in a namespace. With the database, backend and frontend running, a faulty backend rollout in Task 7 holds four Pods at once (the old and the new backend Pod), and Task 8, Drill 1 scales the backend up by hand, so the original limit left no room. The `pods` value was raised from `"4"` to `"6"` in [platform/dev/quota-and-limits.yaml](../platform/dev/quota-and-limits.yaml) and [platform/staging/quota-and-limits.yaml](../platform/staging/quota-and-limits.yaml), with the reason in each file's header. The CPU and memory values were kept from Assignment 2: a rolling update with the smoke test needs at most 1.75 CPU and about 1.16 GiB of limits, which fits within `limits.cpu: "2"` and `limits.memory: 2Gi`. A third backend replica would need 2.2 CPU of limits, so in Task 8, Drill 1 the quota is still expected to reject it on CPU; `limits.cpu` was deliberately left at the Assignment 2 value.
 2. During the Argo CD installation, `argocd-server` stayed in `CreateContainerConfigError` for about 16 minutes with the message `secret "argocd-redis" not found`. The Secret is created by the `secret-init` init container of the Redis Pod (`argocd admin redis-initial-password`). On the slow network all Pods waited about seven minutes for the 211 MB `quay.io/argoproj/argocd:v3.5.6` image, and `argocd-server` received it two seconds before the Redis init container ran, so the Secret did not exist yet. The kubelet pulls one image at a time per node and the upstream manifest uses `imagePullPolicy: Always`, so the retry waited behind the Redis and Dex image pulls on the same node. Once those finished, the container was created and started without any change. Nothing in `bootstrap/argocd` was involved: the two patches touch only `argocd-cm` and `argocd-rbac-cm`.
 3. The Dex Pod restarted once with `server.secretkey is missing`. The key is written into `argocd-secret` by `argocd-server` on its first start, and Dex started before that happened. After the restart the key existed and Dex stayed Running.
+4. After `kubectl apply -f bootstrap/root`, the root Application stayed at `Unknown` with `ComparisonError: ... context deadline exceeded`. The repo server logs showed `git checkout ... fatal: unable to read tree` (the first clone had been cut off) followed by `git fetch ... failed timeout after 1m30s` on every retry. GitHub was serving data at about 28 KB/s, the repository is about 4 MB, and the repo server stops any git command after 90 seconds by default; a stopped fetch starts again from zero, so it could never finish. A hard refresh gave the same result. The fix was declarative: a small patch, [bootstrap/argocd/repo-server-exec-timeout-patch.yaml](../bootstrap/argocd/repo-server-exec-timeout-patch.yaml), sets `ARGOCD_EXEC_TIMEOUT` to `10m` on `argocd-repo-server`. It is referenced from the kustomization next to the two ConfigMap patches, committed, and applied by re-running the Task 2 bootstrap with server side apply. The upstream manifest itself was not changed, and the README lists the setting so a rebuild uses it too. New screenshots were also saved at half size as compressed PNG files to keep the repository small.
