@@ -57,3 +57,15 @@ spec:
       kind: ServiceAccount
     - group: batch
       kind: Job
+    # Added in Task 6: the chart does not render these two kinds. They are
+    # created in the cluster by the Deployment, StatefulSet and Job controllers.
+    # Argo CD v3.5.6 leaves any kind this list does not permit out of the
+    # Application's resource tree, so without them no Pod appears under
+    # tasktracker-dev or tasktracker-staging and no Pod logs can be read through
+    # Argo CD (Task 6 step 4, Task 7). They are workload kinds in the project's
+    # own namespaces, still bounded by the namespace quota; they do not let the
+    # project change its own limits.
+    - group: apps
+      kind: ReplicaSet
+    - group: ""
+      kind: Pod
